@@ -1,0 +1,3 @@
+[submodule "libs/mcp2515"]
+	path = libs/mcp2515
+	url = git@github.com:Pablo-Jean/mcp2515.git

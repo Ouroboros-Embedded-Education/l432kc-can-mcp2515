@@ -19,12 +19,14 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "spi.h"
+#include "tim.h"
 #include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <string.h>
+#include "CANSPI.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -45,7 +47,10 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+canspi_t CanInstance;
+mcp2515_t mcp2515Instance;
 
+volatile bool ultrasonicMeasurementReady = false;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -56,7 +61,107 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* Callbacks */
 
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+	if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_4)
+	{
+		ultrasonicMeasurementReady = true;
+	}
+}
+
+/* Functions for MCP2515 CAN */
+void _can_spi_transmit(uint8_t *data, uint16_t size)
+{
+	HAL_SPI_Transmit(&hspi1, data, size, HAL_MAX_DELAY);
+}
+
+void _can_spi_receive(uint8_t *data, uint16_t size)
+{
+	HAL_SPI_Receive(&hspi1, data, size, HAL_MAX_DELAY);
+}
+
+void _can_spi_chip_select(bool select)
+{
+	if (select)
+	{
+		HAL_GPIO_WritePin(MCP_CS_GPIO_Port, MCP_CS_Pin, GPIO_PIN_RESET);
+	}
+	else
+	{
+		HAL_GPIO_WritePin(MCP_CS_GPIO_Port, MCP_CS_Pin, GPIO_PIN_SET);
+	}
+}
+
+/* Initialize the CAN instance with the SPI function pointers */
+void CAN_Init()
+{
+	mcp2515Instance.SPI_Transmit_Func = _can_spi_transmit;
+	mcp2515Instance.SPI_Receive_Func = _can_spi_receive;
+	mcp2515Instance.SPI_ChipSelect_Func = _can_spi_chip_select;
+
+	can_init_t canInitParams = {
+		.mcp2515Instance = mcp2515Instance,
+		.bitRate = CAN_BIT_RATE_125K_8MHZ
+	};
+
+	CANSPI_Initialize(&CanInstance, &canInitParams);
+}
+
+void CAN_SendMessage(uint32_t id, uint8_t *data, uint8_t dlc)
+{
+	can_msg_t msg;
+	msg.idType = dSTANDARD_CAN_MSG_ID_2_0B;
+	msg.id = id;
+	msg.dlc = dlc;
+	memcpy(&msg.data0, data, dlc);
+
+	CANSPI_Transmit(&CanInstance, &msg);
+}
+
+/* HC-SR04 Ultrasonic Sensor */
+void Ultrasonic_Init()
+{
+	// Initialize the ultrasonic sensor (if needed)
+}
+
+uint32_t Ultrasonic_Read(){
+	TIM_IC_InitTypeDef sConfig = {0};
+	uint32_t pulseDuration, distance_cm;
+	uint32_t risiginDuration, fallingDuration;
+
+	HAL_GPIO_WritePin(HC_TRIG_GPIO_Port, HC_TRIG_Pin, GPIO_PIN_SET); // Send trigger pulse
+
+	sConfig.ICPolarity = TIM_INPUTCHANNELPOLARITY_RISING;
+	sConfig.ICSelection = TIM_ICSELECTION_DIRECTTI;
+	sConfig.ICPrescaler = TIM_ICPSC_DIV1;
+	sConfig.ICFilter = 0;
+	HAL_TIM_IC_ConfigChannel(&htim1, &sConfig, TIM_CHANNEL_4); // Configure the timer for input capture on channel 4
+
+	ultrasonicMeasurementReady = false; // Reset the measurement ready flag
+	__HAL_TIM_SET_COUNTER(&htim1, 0); // Reset the timer counter
+	HAL_TIM_IC_Start_IT(&htim1, TIM_CHANNEL_4); // Start the timer in input capture mode
+
+	HAL_GPIO_WritePin(HC_TRIG_GPIO_Port, HC_TRIG_Pin, GPIO_PIN_RESET); // End trigger pulse
+
+	while(ultrasonicMeasurementReady == false); // Wait until the measurement is ready
+	ultrasonicMeasurementReady = false; // Reset the flag for the next measurement
+	risiginDuration = __HAL_TIM_GET_COMPARE(&htim1, TIM_CHANNEL_4); // Get the captured value (pulse duration)
+
+	sConfig.ICPolarity = TIM_INPUTCHANNELPOLARITY_FALLING;
+	HAL_TIM_IC_ConfigChannel(&htim1, &sConfig, TIM_CHANNEL_4); // Configure the timer for input capture on channel 4
+	HAL_TIM_IC_Start_IT(&htim1, TIM_CHANNEL_4); // Start the timer in input capture mode
+
+	while(ultrasonicMeasurementReady == false); // Wait until the measurement is ready
+	fallingDuration = __HAL_TIM_GET_COMPARE(&htim1, TIM_CHANNEL_4); // Get the captured value (pulse duration)
+
+	pulseDuration = fallingDuration - risiginDuration; // Calculate the pulse duration
+	distance_cm = pulseDuration * 0.0343 / 2; // Convert pulse duration to distance (speed of sound is approximately 343 m/s)
+
+	HAL_TIM_IC_Stop_IT(&htim1, TIM_CHANNEL_4); // Stop the timer
+	return distance_cm;
+}
 /* USER CODE END 0 */
 
 /**
@@ -67,7 +172,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+	uint32_t distance_cm;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -90,14 +195,22 @@ int main(void)
   MX_GPIO_Init();
   MX_SPI1_Init();
   MX_USART2_UART_Init();
+  MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-
+  CAN_Init();
+  Ultrasonic_Init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+	  distance_cm = Ultrasonic_Read();
+	  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
+	  CAN_SendMessage(0x123, (uint8_t*)&distance_cm, 4);
+	  HAL_Delay(100);
+	  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
+	  HAL_Delay(100);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
